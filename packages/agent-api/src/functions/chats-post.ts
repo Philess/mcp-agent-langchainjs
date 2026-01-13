@@ -1,13 +1,12 @@
-import { Readable } from 'node:stream';
-import { randomUUID } from 'node:crypto';
 import { HttpRequest, InvocationContext, HttpResponseInit, app } from '@azure/functions';
-import { createAgent, AIMessage, HumanMessage } from 'langchain';
-import { ChatOpenAI } from '@langchain/openai';
-import { AzureCosmsosDBNoSQLChatMessageHistory } from '@langchain/azure-cosmosdb';
-import { MultiServerMCPClient } from '@langchain/mcp-adapters';
-import { StreamEvent } from '@langchain/core/tracers/log_stream';
-import { getAzureOpenAiTokenProvider, getCredentials, getInternalUserId } from '../auth.js';
 import { type AIChatCompletionRequest, type AIChatCompletionDelta } from '../models.js';
+import { ChatOpenAI } from '@langchain/openai';
+import { DefaultAzureCredential, getBearerTokenProvider } from '@azure/identity';
+import { MultiServerMCPClient } from "@langchain/mcp-adapters";
+import { createAgent, AIMessage, HumanMessage } from 'langchain';
+import { Readable } from 'node:stream';
+import { StreamEvent } from '@langchain/core/tracers/log_stream';
+
 
 const agentSystemPrompt = `## Role
 You an expert assistant that helps users with managing burger orders. Use the provided tools to get the information you need and perform actions on behalf of the user.
@@ -19,12 +18,6 @@ The restaurant is called Contoso Burgers. Contoso Burgets always provides french
 
 ## Task
 1. Help the user with their request, ask any clarifying questions if needed.
-2. ALWAYS generate 3 very brief follow-up questions that the user would likely ask next, as if you were the user.
-Enclose the follow-up questions in double angle brackets. Example:
-<<Do you have vegan options?>>
-<<How can I cancel my order?>>
-<<What are the available sauces?>>
-Make sure the last question ends with ">>", and phrase the questions as if you were the user, not the assistant.
 
 ## Instructions
 - Always use the tools provided to get the information requested or perform any actions
@@ -37,7 +30,6 @@ Make sure the last question ends with ">>", and phrase the questions as if you w
 - When using images in answers, use tables if you are showing multiple images in a list, to make the layout cleaner. Otherwise, try using a single image at the bottom of your answer.
 `;
 
-const titleSystemPrompt = `Create a title for this chat session, based on the user question. The title should be less than 32 characters. Do NOT use double-quotes. The title should be concise, descriptive, and catchy. Respond with only the title, no other text.`;
 
 export async function postChats(request: HttpRequest, context: InvocationContext): Promise<HttpResponseInit> {
   const azureOpenAiEndpoint = process.env.AZURE_OPENAI_API_ENDPOINT;
@@ -45,14 +37,14 @@ export async function postChats(request: HttpRequest, context: InvocationContext
 
   try {
     const requestBody = (await request.json()) as AIChatCompletionRequest;
-    const { messages, context: chatContext } = requestBody;
+    const { messages } = requestBody;
 
-    const userId = await getInternalUserId(request, requestBody);
+    const userId = process.env.USER_ID ?? requestBody?.context?.userId;
     if (!userId) {
       return {
         status: 400,
         jsonBody: {
-          error: 'Invalid or missing userId in the request',
+          error: 'Invalid or missing userId in the environment variables',
         },
       };
     }
@@ -66,9 +58,6 @@ export async function postChats(request: HttpRequest, context: InvocationContext
       };
     }
 
-    const sessionId = ((chatContext as any)?.sessionId as string) || randomUUID();
-    context.log(`userId: ${userId}, sessionId: ${sessionId}`);
-
     if (!azureOpenAiEndpoint || !burgerMcpUrl) {
       const errorMessage = 'Missing required environment variables: AZURE_OPENAI_API_ENDPOINT or BURGER_MCP_URL';
       context.error(errorMessage);
@@ -80,19 +69,13 @@ export async function postChats(request: HttpRequest, context: InvocationContext
       };
     }
 
+    // TODO: Implement the AI agent here
     const model = new ChatOpenAI({
       configuration: { baseURL: azureOpenAiEndpoint },
       modelName: process.env.AZURE_OPENAI_MODEL ?? 'gpt-5-mini',
       streaming: true,
       useResponsesApi: true,
       apiKey: getAzureOpenAiTokenProvider(),
-    });
-    const chatHistory = new AzureCosmsosDBNoSQLChatMessageHistory({
-      sessionId,
-      userId,
-      credentials: getCredentials(),
-      containerName: 'history',
-      databaseName: 'historyDB',
     });
 
     context.log(`Connecting to Burger MCP server at ${burgerMcpUrl}`);
@@ -112,68 +95,34 @@ export async function postChats(request: HttpRequest, context: InvocationContext
       systemPrompt: agentSystemPrompt,
     });
 
-    const question = messages.at(-1)!.content;
-    const previousMessages = await chatHistory.getMessages();
-    context.log(`Previous messages in history: ${previousMessages.length}`);
+    const lcMessages = messages.map((m) =>
+      m.role === 'user' ? new HumanMessage(m.content) : new AIMessage(m.content),
+    );
 
     // Start the agent and stream the response events
     const responseStream = agent.streamEvents(
       {
-        messages: [['human', `userId: ${userId}`], ...previousMessages, ['human', question]],
+        messages: [
+          new HumanMessage(`userId: ${userId}`),
+          ...lcMessages],
       },
-      {
-        configurable: { sessionId },
-        version: 'v2',
-      },
+      { version: 'v2' },
     );
 
-    // Create a short title for this chat session
-    const generateSessionTitle = async () => {
-      const { title } = await chatHistory.getContext();
-      if (!title) {
-        const response = await model.invoke([
-          ['system', titleSystemPrompt],
-          ['human', question],
-        ]);
-        context.log(`Title for session: ${response.text}`);
-        chatHistory.setContext({ title: response.text });
-      }
-    };
-
-    // We don't await this yet, to allow parallel execution.
-    // We'll await it later, after the response is fully sent.
-    const sessionTitlePromise = generateSessionTitle();
-
-    // Update chat history when the response is complete
-    const onResponseComplete = async (content: string) => {
-      try {
-        if (content) {
-          // When no content is generated, do not update the history as it's likely an error
-          await chatHistory.addMessages([new HumanMessage(question), new AIMessage(content)]);
-          context.log('Chat history updated successfully');
-
-          // Ensure the session title has finished generating
-          await sessionTitlePromise;
-        }
-
-        // Close MCP client connection
-        await client.close();
-      } catch (error) {
-        context.error('Error after response completion:', error);
-      }
-    };
-
-    const jsonStream = Readable.from(createJsonStream(responseStream, sessionId, onResponseComplete));
+        // Convert the LangChain stream into a Readable stream of JSON chunks
+    const jsonStream = Readable.from(createJsonStream(responseStream));
 
     return {
       headers: {
         // This content type is needed for streaming responses
-        // when using a SWA linked backend API
+        // from an Azure Static Web Apps linked backend API
         'Content-Type': 'text/event-stream',
         'Transfer-Encoding': 'chunked',
       },
       body: jsonStream,
     };
+
+
   } catch (_error: unknown) {
     const error = _error as Error;
     context.error(`Error when processing chat-post request: ${error.message}`);
@@ -187,61 +136,36 @@ export async function postChats(request: HttpRequest, context: InvocationContext
   }
 }
 
+function getAzureOpenAiTokenProvider() {
+  // Automatically find and use the current user identity
+  const credentials = new DefaultAzureCredential();
+
+  // Set up token provider
+  const getToken = getBearerTokenProvider(credentials, 'https://cognitiveservices.azure.com/.default');
+  return async () => {
+    try {
+      return await getToken();
+    } catch {
+      // When using Ollama or an external OpenAI proxy,
+      // Azure identity is not supported, so we use a dummy key instead.
+      console.warn('Failed to get Azure OpenAI token, using dummy key');
+      return '__dummy';
+    }
+  };
+}
+
 // Transform the response chunks into a JSON stream
-async function* createJsonStream(
-  chunks: AsyncIterable<StreamEvent>,
-  sessionId: string,
-  onComplete: (responseContent: string) => Promise<void>,
-) {
+async function* createJsonStream(chunks: AsyncIterable<StreamEvent>) {
   for await (const chunk of chunks) {
     const { data } = chunk;
     let responseChunk: AIChatCompletionDelta | undefined;
 
-    if (chunk.event === 'on_chat_model_end' && data.output?.content.length > 0) {
-      // End of our agentic chain
-      const content = data?.output.content[0].text ?? data.output.content ?? '';
-      await onComplete(content);
-    } else if (chunk.event === 'on_chat_model_stream' && data.chunk.content.length > 0) {
-      // Streaming response from the LLM
+    if (chunk.event === 'on_chat_model_stream' && data.chunk.content.length > 0) {
+      // LLM is streaming the final response
       responseChunk = {
         delta: {
           content: data.chunk.content[0].text ?? data.chunk.content,
           role: 'assistant',
-        },
-      };
-    } else if (chunk.event === 'on_chat_model_end') {
-      // Intermediate LLM response (no content)
-      responseChunk = {
-        delta: {
-          context: {
-            intermediateSteps: [
-              {
-                type: 'llm',
-                name: chunk.name,
-                input: data.input ? JSON.stringify(data.input) : undefined,
-                output:
-                  data?.output.content.length > 0
-                    ? JSON.stringify(data?.output.content)
-                    : JSON.stringify(data?.output.tool_calls),
-              },
-            ],
-          },
-        },
-      };
-    } else if (chunk.event === 'on_tool_end') {
-      // Tool call completed
-      responseChunk = {
-        delta: {
-          context: {
-            intermediateSteps: [
-              {
-                type: 'tool',
-                name: chunk.name,
-                input: data?.input?.input ?? undefined,
-                output: data?.output.content ?? undefined,
-              },
-            ],
-          },
         },
       };
     } else if (chunk.event === 'on_chat_model_start') {
@@ -256,7 +180,6 @@ async function* createJsonStream(
             },
           },
         },
-        context: { sessionId },
       };
     } else if (chunk.event === 'on_tool_start') {
       // Start of a new tool call
@@ -282,6 +205,8 @@ async function* createJsonStream(
     yield JSON.stringify(responseChunk) + '\n';
   }
 }
+
+
 
 app.setup({ enableHttpStream: true });
 app.http('chats-post', {
